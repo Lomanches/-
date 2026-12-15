@@ -1,44 +1,105 @@
 import asyncio
+import json
 import logging
 import os
-from datetime import datetime
-from typing import Optional
+from typing import Dict, Optional
 
 from maxapi import Bot, Dispatcher, F
-from maxapi.types import BotStarted, Command, MessageCreated
+from maxapi.enums.intent import Intent
+from maxapi.types import (
+    Attachment,
+    BotStarted,
+    ButtonsPayload,
+    CallbackButton,
+    Command,
+    MessageCallback,
+    MessageCreated,
+)
 
 # ==========================================
 # Настройки и тарифы
 # ==========================================
-# Вставьте сюда токен, который получите в личном кабинете MAX для бизнеса
+# Вставьте сюда токен из личного кабинета MAX для бизнеса (в кавычках)
+# Или задайте переменную окружения MAX_BOT_TOKEN на хостинге
 BOT_TOKEN = os.getenv("MAX_BOT_TOKEN", "f9LHodD0cOL4_2TG6bxqlxlyN9039mD29VF3L-8moRaJkYJ0RIJfqLielMeYIMClTO0F17zCwg87w1Hd4C7u")
 
-BASE_HOURLY_RATE = 120.0        # Базовая ставка за час
-ORDER_RATE = 35.0               # Оплата за 1 заказ
-MON_SUN_BONUS_PER_HOUR = 15.0   # Доплата за час в понедельник и воскресенье
-LONG_SHIFT_HOURS = 10.0         # Порог длинной смены (в часах)
+BASE_HOURLY_RATE = 120.0          # Базовая ставка за час
+ORDER_RATE = 35.0                 # Оплата за 1 заказ
+MON_SUN_BONUS_PER_HOUR = 15.0     # Доплата за час в Пн и Вс
+LONG_SHIFT_HOURS = 10.0           # Порог длинной смены (в часах)
 LONG_SHIFT_BONUS_PER_HOUR = 60.0  # Доплата за час от 10 часов (в любой день недели)
 
-WEEKDAY_NAMES = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"]
+DATA_FILE = "week_data.json"
 
-# Словарь для распознавания дня недели из текста
-WEEKDAY_ALIASES = {
-    "пн": 0, "пон": 0, "понедельник": 0,
-    "вт": 1, "вторник": 1,
-    "ср": 2, "среда": 2, "среду": 2,
-    "чт": 3, "четверг": 3,
-    "пт": 4, "пятница": 4, "пятницу": 4,
-    "сб": 5, "суббота": 5, "субботу": 5,
-    "вс": 6, "вск": 6, "воскресенье": 6,
-}
+WEEKDAYS_SHORT = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"]
+WEEKDAYS_FULL = [
+    "Понедельник",
+    "Вторник",
+    "Среда",
+    "Четверг",
+    "Пятница",
+    "Суббота",
+    "Воскресенье",
+]
 
 logging.basicConfig(level=logging.INFO)
-bot = Bot(BOT_TOKEN)
+bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
+
+# Состояние ожидания ввода: {user_id: weekday_index (0..6)}
+awaiting_day: Dict[int, int] = {}
 
 
 # ==========================================
-# Логика расчёта зарплаты
+# Хранение текущей недели (простой JSON-файл)
+# ==========================================
+def load_all_weeks() -> dict:
+    if not os.path.exists(DATA_FILE):
+        return {}
+    try:
+        with open(DATA_FILE, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def save_all_weeks(data: dict) -> None:
+    with open(DATA_FILE, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+
+
+def get_user_week(user_id: int) -> dict:
+    data = load_all_weeks()
+    return data.get(str(user_id), {})
+
+
+def save_user_day(user_id: int, weekday: int, shift_info: dict) -> None:
+    data = load_all_weeks()
+    uid = str(user_id)
+    if uid not in data:
+        data[uid] = {}
+    data[uid][str(weekday)] = shift_info
+    save_all_weeks(data)
+
+
+def delete_user_day(user_id: int, weekday: int) -> None:
+    data = load_all_weeks()
+    uid = str(user_id)
+    if uid in data and str(weekday) in data[uid]:
+        del data[uid][str(weekday)]
+        save_all_weeks(data)
+
+
+def clear_user_week(user_id: int) -> None:
+    data = load_all_weeks()
+    uid = str(user_id)
+    if uid in data:
+        del data[uid]
+        save_all_weeks(data)
+
+
+# ==========================================
+# Расчёт и форматирование
 # ==========================================
 def calculate_shift(hours: float, orders: int, weekday: int, weather_bonus: float = 0.0) -> dict:
     is_mon_or_sun = weekday in (0, 6)
@@ -50,15 +111,19 @@ def calculate_shift(hours: float, orders: int, weekday: int, weather_bonus: floa
 
     hours_pay = round(hours * hourly_rate, 2)
     orders_pay = round(orders * ORDER_RATE, 2)
-    total_pay = round(hours_pay + orders_pay + weather_bonus, 2)
+    base_pay = round(hours_pay + orders_pay, 2)
+    total_pay = round(base_pay + weather_bonus, 2)
 
     return {
         "weekday": weekday,
+        "hours": hours,
+        "orders": orders,
         "day_bonus": day_bonus,
         "long_bonus": long_bonus,
         "hourly_rate": hourly_rate,
         "hours_pay": hours_pay,
         "orders_pay": orders_pay,
+        "base_pay": base_pay,
         "weather_bonus": round(weather_bonus, 2),
         "total_pay": total_pay,
     }
@@ -83,16 +148,14 @@ def parse_number(token: str) -> Optional[float]:
         return None
 
 
-def parse_shift_input(text: str) -> Optional[tuple[float, int, int, float]]:
+def parse_shift_numbers(text: str) -> Optional[tuple[float, int, float]]:
     """
-    Принимает строку вида:
-      '10 25'           -> 10 часов, 25 заказов, сегодняшний день недели, 0 погода
-      '10 25 вс'        -> 10 часов, 25 заказов, воскресенье, 0 погода
-      '10 25 350'       -> 10 часов, 25 заказов, сегодня, 350 ₽ погода
-      '10 25 пн 350'    -> 10 часов, 25 заказов, понедельник, 350 ₽ погода
+    Разбирает ввод вида:
+      '10 25'     -> 10 часов, 25 заказов, 0 погода
+      '10 25 400' -> 10 часов, 25 заказов, 400 ₽ погода
     """
-    parts = text.strip().lower().split()
-    if len(parts) < 2:
+    parts = text.strip().split()
+    if len(parts) not in (2, 3):
         return None
 
     hours = parse_number(parts[0])
@@ -102,90 +165,341 @@ def parse_shift_input(text: str) -> Optional[tuple[float, int, int, float]]:
     if hours <= 0 or hours > 24 or orders_num < 0:
         return None
 
-    orders = int(orders_num)
-    weekday = datetime.now().weekday()
     weather_bonus = 0.0
+    if len(parts) == 3:
+        w = parse_number(parts[2])
+        if w is None or w < 0:
+            return None
+        weather_bonus = w
 
-    for extra in parts[2:]:
-        if extra in WEEKDAY_ALIASES:
-            weekday = WEEKDAY_ALIASES[extra]
-        else:
-            val = parse_number(extra)
-            if val is None or val < 0:
-                return None
-            weather_bonus = val
-
-    return hours, orders, weekday, weather_bonus
+    return hours, int(orders_num), weather_bonus
 
 
-def build_help_text() -> str:
+# ==========================================
+# Клавиатуры (кнопки)
+# ==========================================
+def build_main_menu(user_id: int) -> Attachment:
+    week = get_user_week(user_id)
+
+    def day_btn(idx: int) -> CallbackButton:
+        filled = str(idx) in week
+        prefix = "✅ " if filled else "➕ "
+        intent = Intent.POSITIVE if filled else Intent.DEFAULT
+        return CallbackButton(
+            text=f"{prefix}{WEEKDAYS_SHORT[idx]}",
+            payload=f"day:{idx}",
+            intent=intent,
+        )
+
+    buttons = ButtonsPayload(
+        buttons=[
+            [day_btn(0), day_btn(1), day_btn(2), day_btn(3)],
+            [day_btn(4), day_btn(5), day_btn(6)],
+            [
+                CallbackButton(
+                    text="📊 Посчитать итог недели",
+                    payload="week_summary",
+                    intent=Intent.POSITIVE,
+                )
+            ],
+            [
+                CallbackButton(
+                    text="🗑 Очистить неделю",
+                    payload="week_clear_ask",
+                    intent=Intent.NEGATIVE,
+                )
+            ],
+        ]
+    )
+    return Attachment(type="inline_keyboard", payload=buttons)
+
+
+def build_day_input_keyboard(weekday: int, has_saved: bool) -> Attachment:
+    row = []
+    if has_saved:
+        row.append(
+            CallbackButton(
+                text=f"❌ Удалить {WEEKDAYS_SHORT[weekday]}",
+                payload=f"day_delete:{weekday}",
+                intent=Intent.NEGATIVE,
+            )
+        )
+    row.append(
+        CallbackButton(
+            text="🔙 Назад в меню",
+            payload="back_menu",
+            intent=Intent.DEFAULT,
+        )
+    )
+    return Attachment(type="inline_keyboard", payload=ButtonsPayload(buttons=[row]))
+
+
+def build_summary_keyboard() -> Attachment:
+    buttons = ButtonsPayload(
+        buttons=[
+            [
+                CallbackButton(
+                    text="🔙 К дням недели",
+                    payload="back_menu",
+                    intent=Intent.DEFAULT,
+                ),
+                CallbackButton(
+                    text="🗑 Начать новую неделю",
+                    payload="week_clear_ask",
+                    intent=Intent.NEGATIVE,
+                ),
+            ]
+        ]
+    )
+    return Attachment(type="inline_keyboard", payload=buttons)
+
+
+def build_clear_confirm_keyboard() -> Attachment:
+    buttons = ButtonsPayload(
+        buttons=[
+            [
+                CallbackButton(
+                    text="✅ Да, очистить",
+                    payload="week_clear_confirm",
+                    intent=Intent.NEGATIVE,
+                ),
+                CallbackButton(
+                    text="Отмена",
+                    payload="back_menu",
+                    intent=Intent.DEFAULT,
+                ),
+            ]
+        ]
+    )
+    return Attachment(type="inline_keyboard", payload=buttons)
+
+
+def build_menu_text(user_id: int) -> str:
+    week = get_user_week(user_id)
+    filled_count = len(week)
+    total_week = sum(item["total_pay"] for item in week.values())
+    status = (
+        f"Заполнено дней: {filled_count} из 7 | Накоплено: {format_rub(total_week)}"
+        if filled_count > 0
+        else "Неделя пока пустая — выбери день ниже."
+    )
     return (
-        "Привет! Это калькулятор зарплаты курьера Самоката.\n\n"
-        "Тарифы:\n"
-        f"• База: {int(BASE_HOURLY_RATE)} ₽/час\n"
-        f"• Заказ: {int(ORDER_RATE)} ₽\n"
-        f"• Понедельник / воскресенье: +{int(MON_SUN_BONUS_PER_HOUR)} ₽/час\n"
-        f"• Смена от {int(LONG_SHIFT_HOURS)} часов (в любой день): +{int(LONG_SHIFT_BONUS_PER_HOUR)} ₽/час\n\n"
-        "Просто напиши мне данные смены через пробел:\n"
-        "• 10 25 — 10 часов, 25 заказов (день недели возьмётся сегодняшний)\n"
-        "• 10 25 вс — 10 часов, 25 заказов, воскресенье\n"
-        "• 10 25 вт 400 — 10 часов, 25 заказов, вторник, погодная надбавка 400 ₽\n"
-        "• 8.5 18 300 — 8.5 часов, 18 заказов, сегодня, погодная надбавка 300 ₽"
+        "🛵 Калькулятор зарплаты курьера Самоката\n\n"
+        f"Тарифы: {int(BASE_HOURLY_RATE)} ₽/ч · {int(ORDER_RATE)} ₽/заказ\n"
+        f"Доплаты: +{int(MON_SUN_BONUS_PER_HOUR)} ₽/ч (Пн, Вс) · +{int(LONG_SHIFT_BONUS_PER_HOUR)} ₽/ч (от {int(LONG_SHIFT_HOURS)} ч в любой день)\n\n"
+        f"{status}"
     )
 
 
+def build_shift_text(calc: dict) -> str:
+    wd_full = WEEKDAYS_FULL[calc["weekday"]]
+    bonuses = []
+    if calc["day_bonus"] > 0:
+        bonuses.append(f"+{int(calc['day_bonus'])} ₽/ч ({WEEKDAYS_SHORT[calc['weekday']]})")
+    if calc["long_bonus"] > 0:
+        bonuses.append(f"+{int(calc['long_bonus'])} ₽/ч (10+ ч)")
+    bonus_note = f" ({', '.join(bonuses)})" if bonuses else ""
+
+    lines = [
+        f"✅ {wd_full} сохранён:",
+        f"• Часы: {format_hours(calc['hours'])} ч × {int(calc['hourly_rate'])} ₽{bonus_note} = {format_rub(calc['hours_pay'])}",
+        f"• Заказы: {calc['orders']} шт. × {int(ORDER_RATE)} ₽ = {format_rub(calc['orders_pay'])}",
+    ]
+    if calc["weather_bonus"] > 0:
+        lines.append(f"• Погодная надбавка: {format_rub(calc['weather_bonus'])}")
+    lines.append(f"💰 Итого за день: {format_rub(calc['total_pay'])}")
+    return "\n".join(lines)
+
+
 # ==========================================
-# Обработчики событий MAX
+# Обработчики MAX
 # ==========================================
 @dp.bot_started()
 async def on_bot_started(event: BotStarted) -> None:
-    await event.bot.send_message(
+    user_id = event.user.user_id
+    awaiting_day.pop(user_id, None)
+    await bot.send_message(
         chat_id=event.chat_id,
-        text=build_help_text(),
+        text=build_menu_text(user_id),
+        attachments=[build_main_menu(user_id)],
     )
 
 
 @dp.message_created(Command("start"))
 async def on_start(event: MessageCreated) -> None:
-    await event.message.answer(build_help_text())
+    user_id = event.message.sender.user_id
+    awaiting_day.pop(user_id, None)
+    await bot.send_message(
+        chat_id=event.message.recipient.chat_id,
+        text=build_menu_text(user_id),
+        attachments=[build_main_menu(user_id)],
+    )
+
+
+@dp.message_callback(F.callback.payload == "back_menu")
+async def on_back_menu(event: MessageCallback) -> None:
+    user_id = event.callback.user.user_id
+    awaiting_day.pop(user_id, None)
+    await event.answer(notification="Меню")
+    await event.message.edit(
+        text=build_menu_text(user_id),
+        attachments=[build_main_menu(user_id)],
+    )
+
+
+@dp.message_callback(F.callback.payload.startswith("day:"))
+async def on_pick_day(event: MessageCallback) -> None:
+    user_id = event.callback.user.user_id
+    weekday = int(event.callback.payload.split(":", 1)[1])
+    awaiting_day[user_id] = weekday
+
+    week = get_user_week(user_id)
+    saved = week.get(str(weekday))
+    wd_full = WEEKDAYS_FULL[weekday]
+    day_note = f" (+{int(MON_SUN_BONUS_PER_HOUR)} ₽/ч за {WEEKDAYS_SHORT[weekday]})" if weekday in (0, 6) else ""
+
+    saved_info = ""
+    if saved:
+        saved_info = (
+            f"\nСейчас записано: {format_hours(saved['hours'])} ч, {saved['orders']} зак."
+            + (f", погода {format_rub(saved['weather_bonus'])}" if saved["weather_bonus"] > 0 else "")
+            + f" = {format_rub(saved['total_pay'])}\n"
+        )
+
+    await event.answer(notification=wd_full)
+    await event.message.edit(
+        text=(
+            f"📅 {wd_full}{day_note}{saved_info}\n"
+            "Отправь одним сообщением через пробел:\n"
+            "<часы> <заказы> [погода]\n\n"
+            "Примеры:\n"
+            "• 10 25 — 10 часов, 25 заказов\n"
+            "• 10 25 400 — 10 часов, 25 заказов и 400 ₽ за погоду"
+        ),
+        attachments=[build_day_input_keyboard(weekday, has_saved=bool(saved))],
+    )
+
+
+@dp.message_callback(F.callback.payload.startswith("day_delete:"))
+async def on_delete_day(event: MessageCallback) -> None:
+    user_id = event.callback.user.user_id
+    weekday = int(event.callback.payload.split(":", 1)[1])
+    awaiting_day.pop(user_id, None)
+    delete_user_day(user_id, weekday)
+
+    await event.answer(notification=f"{WEEKDAYS_FULL[weekday]} удалён")
+    await event.message.edit(
+        text=build_menu_text(user_id),
+        attachments=[build_main_menu(user_id)],
+    )
+
+
+@dp.message_callback(F.callback.payload == "week_summary")
+async def on_week_summary(event: MessageCallback) -> None:
+    user_id = event.callback.user.user_id
+    awaiting_day.pop(user_id, None)
+    week = get_user_week(user_id)
+
+    if not week:
+        await event.answer(notification="Сначала добавь хотя бы один день")
+        return
+
+    lines = ["📊 Итоги недели:\n"]
+    total_hours = 0.0
+    total_orders = 0
+    total_weather = 0.0
+    grand_total = 0.0
+
+    for idx in range(7):
+        item = week.get(str(idx))
+        if not item:
+            continue
+        total_hours += item["hours"]
+        total_orders += item["orders"]
+        total_weather += item["weather_bonus"]
+        grand_total += item["total_pay"]
+
+        weather_str = f" + погода {format_rub(item['weather_bonus'])}" if item["weather_bonus"] > 0 else ""
+        lines.append(
+            f"• {WEEKDAYS_SHORT[idx]}: {format_hours(item['hours'])} ч, {item['orders']} зак."
+            f"{weather_str} → {format_rub(item['total_pay'])}"
+        )
+
+    lines.append("")
+    lines.append(f"Смен: {len(week)} | Часов: {format_hours(total_hours)} | Заказов: {total_orders}")
+    if total_weather > 0:
+        lines.append(f"Погодные надбавки: {format_rub(total_weather)}")
+    lines.append(f"💰 Общий заработок за неделю: {format_rub(grand_total)}")
+
+    await event.answer(notification="Итог недели")
+    await event.message.edit(
+        text="\n".join(lines),
+        attachments=[build_summary_keyboard()],
+    )
+
+
+@dp.message_callback(F.callback.payload == "week_clear_ask")
+async def on_clear_ask(event: MessageCallback) -> None:
+    await event.answer(notification="Подтверждение")
+    await event.message.edit(
+        text="Точно очистить все дни текущей недели и начать заново?",
+        attachments=[build_clear_confirm_keyboard()],
+    )
+
+
+@dp.message_callback(F.callback.payload == "week_clear_confirm")
+async def on_clear_confirm(event: MessageCallback) -> None:
+    user_id = event.callback.user.user_id
+    awaiting_day.pop(user_id, None)
+    clear_user_week(user_id)
+    await event.answer(notification="Неделя очищена")
+    await event.message.edit(
+        text=build_menu_text(user_id),
+        attachments=[build_main_menu(user_id)],
+    )
 
 
 @dp.message_created(F.message.body.text)
 async def on_text_message(event: MessageCreated) -> None:
     text = event.message.body.text.strip()
     if text.startswith("/"):
-        await event.message.answer(build_help_text())
         return
 
-    parsed = parse_shift_input(text)
-    if not parsed:
-        await event.message.answer(
-            "Не понял формат. Напиши через пробел: <часы> <заказы> [день] [погода]\n"
-            "Например: 10 25 или 10 25 вс 350"
+    user_id = event.message.sender.user_id
+    chat_id = event.message.recipient.chat_id
+
+    if user_id not in awaiting_day:
+        await bot.send_message(
+            chat_id=chat_id,
+            text="Сначала нажми на нужный день недели в меню ниже 👇",
+            attachments=[build_main_menu(user_id)],
         )
         return
 
-    hours, orders, weekday, weather_bonus = parsed
+    parsed = parse_shift_numbers(text)
+    if not parsed:
+        weekday = awaiting_day[user_id]
+        await bot.send_message(
+            chat_id=chat_id,
+            text=(
+                f"Не понял формат для дня «{WEEKDAYS_FULL[weekday]}».\n"
+                "Напиши через пробел: <часы> <заказы> [погода]\n"
+                "Например: 10 25 или 10 25 350"
+            ),
+            attachments=[build_day_input_keyboard(weekday, has_saved=str(weekday) in get_user_week(user_id))],
+        )
+        return
+
+    weekday = awaiting_day.pop(user_id)
+    hours, orders, weather_bonus = parsed
     calc = calculate_shift(hours, orders, weekday, weather_bonus)
-    wd_name = WEEKDAY_NAMES[calc["weekday"]]
+    save_user_day(user_id, weekday, calc)
 
-    bonuses = []
-    if calc["day_bonus"] > 0:
-        bonuses.append(f"+{int(calc['day_bonus'])} ₽/ч ({wd_name})")
-    if calc["long_bonus"] > 0:
-        bonuses.append(f"+{int(calc['long_bonus'])} ₽/ч (10+ ч)")
-    bonus_note = f" ({', '.join(bonuses)})" if bonuses else ""
-
-    lines = [
-        f"Расчёт за смену ({wd_name}):",
-        f"• Часы: {format_hours(hours)} ч × {int(calc['hourly_rate'])} ₽{bonus_note} = {format_rub(calc['hours_pay'])}",
-        f"• Заказы: {orders} шт. × {int(ORDER_RATE)} ₽ = {format_rub(calc['orders_pay'])}",
-    ]
-    if calc["weather_bonus"] > 0:
-        lines.append(f"• Погодная надбавка: {format_rub(calc['weather_bonus'])}")
-    lines.append(f"Итого: {format_rub(calc['total_pay'])}")
-
-    await event.message.answer("\n".join(lines))
+    await bot.send_message(
+        chat_id=chat_id,
+        text=f"{build_shift_text(calc)}\n\n{build_menu_text(user_id)}",
+        attachments=[build_main_menu(user_id)],
+    )
 
 
 # ==========================================
@@ -193,7 +507,13 @@ async def on_text_message(event: MessageCreated) -> None:
 # ==========================================
 async def main() -> None:
     if BOT_TOKEN == "ВСТАВЬТЕ_СЮДА_ТОКЕН_БОТА":
-        raise RuntimeError("Вставьте токен бота в переменную BOT_TOKEN или в файл кода.")
+        raise RuntimeError("Вставьте токен бота в BOT_TOKEN или переменную окружения MAX_BOT_TOKEN.")
+
+    try:
+        await bot.delete_webhook()
+    except Exception:
+        pass
+
     await dp.start_polling(bot)
 
 
