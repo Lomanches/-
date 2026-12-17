@@ -23,11 +23,24 @@ from maxapi.types import (
 # Или задайте переменную окружения MAX_BOT_TOKEN на хостинге
 BOT_TOKEN = os.getenv("MAX_BOT_TOKEN", "f9LHodD0cOL4_2TG6bxqlxlyN9039mD29VF3L-8moRaJkYJ0RIJfqLielMeYIMClTO0F17zCwg87w1Hd4C7u")
 
-BASE_HOURLY_RATE = 120.0          # Базовая ставка за час
-ORDER_RATE = 35.0                 # Оплата за 1 заказ
+ORDER_RATE = 35.0                 # Оплата за 1 заказ (одинаково для всех)
 MON_SUN_BONUS_PER_HOUR = 15.0     # Доплата за час в Пн и Вс
 LONG_SHIFT_HOURS = 10.0           # Порог длинной смены (в часах)
-LONG_SHIFT_BONUS_PER_HOUR = 60.0  # Доплата за час от 10 часов (в любой день недели)
+
+ROLES = {
+    "bike": {
+        "name": "🚲 Велокурьер",
+        "short": "Вело",
+        "hourly_rate": 100.0,
+        "long_bonus": 40.0,
+    },
+    "ebike": {
+        "name": "⚡️ Электровелокурьер",
+        "short": "Электровело",
+        "hourly_rate": 120.0,
+        "long_bonus": 60.0,
+    },
+}
 
 DATA_FILE = "week_data.json"
 
@@ -48,12 +61,14 @@ dp = Dispatcher()
 
 # Состояние ожидания ввода: {user_id: weekday_index (0..6)}
 awaiting_day: Dict[int, int] = {}
+# Временный выбор роли при настройке: {user_id: "bike" | "ebike"}
+pending_role: Dict[int, str] = {}
 
 
 # ==========================================
-# Хранение текущей недели (простой JSON-файл)
+# Хранение данных пользователя (JSON)
 # ==========================================
-def load_all_weeks() -> dict:
+def load_all_data() -> dict:
     if not os.path.exists(DATA_FILE):
         return {}
     try:
@@ -63,51 +78,102 @@ def load_all_weeks() -> dict:
         return {}
 
 
-def save_all_weeks(data: dict) -> None:
+def save_all_data(data: dict) -> None:
     with open(DATA_FILE, "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False, indent=2)
 
 
+def _normalize_user_entry(entry: dict) -> dict:
+    if "days" in entry or "settings" in entry:
+        return {
+            "settings": entry.get("settings"),
+            "days": entry.get("days", {}),
+        }
+    # Совместимость со старым форматом файла, где дни лежали в корне
+    return {"settings": None, "days": entry}
+
+
+def get_user_settings(user_id: int) -> Optional[dict]:
+    data = load_all_data()
+    raw = data.get(str(user_id))
+    if not raw:
+        return None
+    return _normalize_user_entry(raw).get("settings")
+
+
+def save_user_settings(user_id: int, role: str, use_long_bonus: bool) -> None:
+    data = load_all_data()
+    uid = str(user_id)
+    entry = _normalize_user_entry(data.get(uid, {}))
+    entry["settings"] = {
+        "role": role,
+        "use_long_bonus": bool(use_long_bonus),
+    }
+    data[uid] = entry
+    save_all_data(data)
+
+
 def get_user_week(user_id: int) -> dict:
-    data = load_all_weeks()
-    return data.get(str(user_id), {})
+    data = load_all_data()
+    raw = data.get(str(user_id))
+    if not raw:
+        return {}
+    return _normalize_user_entry(raw).get("days", {})
 
 
 def save_user_day(user_id: int, weekday: int, shift_info: dict) -> None:
-    data = load_all_weeks()
+    data = load_all_data()
     uid = str(user_id)
-    if uid not in data:
-        data[uid] = {}
-    data[uid][str(weekday)] = shift_info
-    save_all_weeks(data)
+    entry = _normalize_user_entry(data.get(uid, {}))
+    entry["days"][str(weekday)] = shift_info
+    data[uid] = entry
+    save_all_data(data)
 
 
 def delete_user_day(user_id: int, weekday: int) -> None:
-    data = load_all_weeks()
+    data = load_all_data()
     uid = str(user_id)
-    if uid in data and str(weekday) in data[uid]:
-        del data[uid][str(weekday)]
-        save_all_weeks(data)
+    if uid not in data:
+        return
+    entry = _normalize_user_entry(data[uid])
+    if str(weekday) in entry["days"]:
+        del entry["days"][str(weekday)]
+        data[uid] = entry
+        save_all_data(data)
 
 
 def clear_user_week(user_id: int) -> None:
-    data = load_all_weeks()
+    data = load_all_data()
     uid = str(user_id)
-    if uid in data:
-        del data[uid]
-        save_all_weeks(data)
+    if uid not in data:
+        return
+    entry = _normalize_user_entry(data[uid])
+    entry["days"] = {}
+    data[uid] = entry
+    save_all_data(data)
 
 
 # ==========================================
 # Расчёт и форматирование
 # ==========================================
-def calculate_shift(hours: float, orders: int, weekday: int, weather_bonus: float = 0.0) -> dict:
-    is_mon_or_sun = weekday in (0, 6)
-    is_long_shift = hours >= LONG_SHIFT_HOURS
+def calculate_shift(
+    hours: float,
+    orders: int,
+    weekday: int,
+    settings: dict,
+    weather_bonus: float = 0.0,
+) -> dict:
+    role_key = settings["role"]
+    use_long_bonus = settings["use_long_bonus"]
+    role = ROLES[role_key]
 
+    is_mon_or_sun = weekday in (0, 6)
+    is_long_shift = use_long_bonus and (hours >= LONG_SHIFT_HOURS)
+
+    base_hourly = role["hourly_rate"]
     day_bonus = MON_SUN_BONUS_PER_HOUR if is_mon_or_sun else 0.0
-    long_bonus = LONG_SHIFT_BONUS_PER_HOUR if is_long_shift else 0.0
-    hourly_rate = BASE_HOURLY_RATE + day_bonus + long_bonus
+    long_bonus = role["long_bonus"] if is_long_shift else 0.0
+    hourly_rate = base_hourly + day_bonus + long_bonus
 
     hours_pay = round(hours * hourly_rate, 2)
     orders_pay = round(orders * ORDER_RATE, 2)
@@ -118,6 +184,8 @@ def calculate_shift(hours: float, orders: int, weekday: int, weather_bonus: floa
         "weekday": weekday,
         "hours": hours,
         "orders": orders,
+        "role": role_key,
+        "base_hourly": base_hourly,
         "day_bonus": day_bonus,
         "long_bonus": long_bonus,
         "hourly_rate": hourly_rate,
@@ -178,6 +246,58 @@ def parse_shift_numbers(text: str) -> Optional[tuple[float, int, float]]:
 # ==========================================
 # Клавиатуры (кнопки)
 # ==========================================
+def build_role_keyboard() -> Attachment:
+    buttons = ButtonsPayload(
+        buttons=[
+            [
+                CallbackButton(
+                    text="🚲 Велокурьер (100 ₽/ч)",
+                    payload="role:bike",
+                    intent=Intent.DEFAULT,
+                )
+            ],
+            [
+                CallbackButton(
+                    text="⚡️ Электровелокурьер (120 ₽/ч)",
+                    payload="role:ebike",
+                    intent=Intent.DEFAULT,
+                )
+            ],
+        ]
+    )
+    return Attachment(type="inline_keyboard", payload=buttons)
+
+
+def build_long_bonus_keyboard(role_key: str) -> Attachment:
+    bonus = int(ROLES[role_key]["long_bonus"])
+    buttons = ButtonsPayload(
+        buttons=[
+            [
+                CallbackButton(
+                    text=f"✅ Да, учитывать (+{bonus} ₽/ч)",
+                    payload="long_bonus:yes",
+                    intent=Intent.POSITIVE,
+                )
+            ],
+            [
+                CallbackButton(
+                    text="❌ Нет, без акции",
+                    payload="long_bonus:no",
+                    intent=Intent.NEGATIVE,
+                )
+            ],
+            [
+                CallbackButton(
+                    text="🔙 Назад к выбору роли",
+                    payload="change_role",
+                    intent=Intent.DEFAULT,
+                )
+            ],
+        ]
+    )
+    return Attachment(type="inline_keyboard", payload=buttons)
+
+
 def build_main_menu(user_id: int) -> Attachment:
     week = get_user_week(user_id)
 
@@ -204,10 +324,15 @@ def build_main_menu(user_id: int) -> Attachment:
             ],
             [
                 CallbackButton(
+                    text="⚙️ Сменить тариф",
+                    payload="change_role",
+                    intent=Intent.DEFAULT,
+                ),
+                CallbackButton(
                     text="🗑 Очистить неделю",
                     payload="week_clear_ask",
                     intent=Intent.NEGATIVE,
-                )
+                ),
             ],
         ]
     )
@@ -274,7 +399,36 @@ def build_clear_confirm_keyboard() -> Attachment:
     return Attachment(type="inline_keyboard", payload=buttons)
 
 
+# ==========================================
+# Текстовые шаблоны
+# ==========================================
+def build_role_text() -> str:
+    return (
+        "🛵 Калькулятор зарплаты курьера Самоката\n\n"
+        "Кем ты работаешь?\n"
+        "• Велокурьер: 100 ₽/ч · 35 ₽/заказ · акция 10+ ч: +40 ₽/ч\n"
+        "• Электровелокурьер: 120 ₽/ч · 35 ₽/заказ · акция 10+ ч: +60 ₽/ч"
+    )
+
+
+def build_long_bonus_text(role_key: str) -> str:
+    role = ROLES[role_key]
+    return (
+        f"Выбрано: {role['name']}\n\n"
+        f"Учитывать акцию за смены от {int(LONG_SHIFT_HOURS)} часов "
+        f"(+{int(role['long_bonus'])} ₽/ч к каждому часу)?"
+    )
+
+
 def build_menu_text(user_id: int) -> str:
+    settings = get_user_settings(user_id)
+    role = ROLES[settings["role"]]
+    bonus_text = (
+        f"+{int(role['long_bonus'])} ₽/ч (от {int(LONG_SHIFT_HOURS)} ч)"
+        if settings["use_long_bonus"]
+        else "без акции 10+ ч"
+    )
+
     week = get_user_week(user_id)
     filled_count = len(week)
     total_week = sum(item["total_pay"] for item in week.values())
@@ -283,10 +437,12 @@ def build_menu_text(user_id: int) -> str:
         if filled_count > 0
         else "Неделя пока пустая — выбери день ниже."
     )
+
     return (
         "🛵 Калькулятор зарплаты курьера Самоката\n\n"
-        f"Тарифы: {int(BASE_HOURLY_RATE)} ₽/ч · {int(ORDER_RATE)} ₽/заказ\n"
-        f"Доплаты: +{int(MON_SUN_BONUS_PER_HOUR)} ₽/ч (Пн, Вс) · +{int(LONG_SHIFT_BONUS_PER_HOUR)} ₽/ч (от {int(LONG_SHIFT_HOURS)} ч в любой день)\n\n"
+        f"Профиль: {role['name']}\n"
+        f"Тарифы: {int(role['hourly_rate'])} ₽/ч · {int(ORDER_RATE)} ₽/заказ\n"
+        f"Доплаты: +{int(MON_SUN_BONUS_PER_HOUR)} ₽/ч (Пн, Вс) · {bonus_text}\n\n"
         f"{status}"
     )
 
@@ -318,10 +474,11 @@ def build_shift_text(calc: dict) -> str:
 async def on_bot_started(event: BotStarted) -> None:
     user_id = event.user.user_id
     awaiting_day.pop(user_id, None)
+    pending_role.pop(user_id, None)
     await bot.send_message(
         chat_id=event.chat_id,
-        text=build_menu_text(user_id),
-        attachments=[build_main_menu(user_id)],
+        text=build_role_text(),
+        attachments=[build_role_keyboard()],
     )
 
 
@@ -329,8 +486,65 @@ async def on_bot_started(event: BotStarted) -> None:
 async def on_start(event: MessageCreated) -> None:
     user_id = event.message.sender.user_id
     awaiting_day.pop(user_id, None)
+    pending_role.pop(user_id, None)
     await bot.send_message(
         chat_id=event.message.recipient.chat_id,
+        text=build_role_text(),
+        attachments=[build_role_keyboard()],
+    )
+
+
+@dp.message_callback(F.callback.payload == "change_role")
+async def on_change_role(event: MessageCallback) -> None:
+    user_id = event.callback.user.user_id
+    awaiting_day.pop(user_id, None)
+    pending_role.pop(user_id, None)
+    await event.answer(notification="Выбор тарифа")
+    await event.message.edit(
+        text=build_role_text(),
+        attachments=[build_role_keyboard()],
+    )
+
+
+@dp.message_callback(F.callback.payload.startswith("role:"))
+async def on_pick_role(event: MessageCallback) -> None:
+    user_id = event.callback.user.user_id
+    role_key = event.callback.payload.split(":", 1)[1]
+    if role_key not in ROLES:
+        await event.answer(notification="Неизвестная роль")
+        return
+
+    pending_role[user_id] = role_key
+    await event.answer(notification=ROLES[role_key]["short"])
+    await event.message.edit(
+        text=build_long_bonus_text(role_key),
+        attachments=[build_long_bonus_keyboard(role_key)],
+    )
+
+
+@dp.message_callback(F.callback.payload.startswith("long_bonus:"))
+async def on_pick_long_bonus(event: MessageCallback) -> None:
+    user_id = event.callback.user.user_id
+    choice = event.callback.payload.split(":", 1)[1]
+    role_key = pending_role.pop(user_id, None)
+
+    if not role_key:
+        current = get_user_settings(user_id)
+        role_key = current["role"] if current else None
+
+    if not role_key or role_key not in ROLES:
+        await event.answer(notification="Сначала выбери роль")
+        await event.message.edit(
+            text=build_role_text(),
+            attachments=[build_role_keyboard()],
+        )
+        return
+
+    use_long_bonus = choice == "yes"
+    save_user_settings(user_id, role_key, use_long_bonus)
+
+    await event.answer(notification="Тариф сохранён")
+    await event.message.edit(
         text=build_menu_text(user_id),
         attachments=[build_main_menu(user_id)],
     )
@@ -340,6 +554,14 @@ async def on_start(event: MessageCreated) -> None:
 async def on_back_menu(event: MessageCallback) -> None:
     user_id = event.callback.user.user_id
     awaiting_day.pop(user_id, None)
+    if not get_user_settings(user_id):
+        await event.answer(notification="Выбери роль")
+        await event.message.edit(
+            text=build_role_text(),
+            attachments=[build_role_keyboard()],
+        )
+        return
+
     await event.answer(notification="Меню")
     await event.message.edit(
         text=build_menu_text(user_id),
@@ -350,6 +572,14 @@ async def on_back_menu(event: MessageCallback) -> None:
 @dp.message_callback(F.callback.payload.startswith("day:"))
 async def on_pick_day(event: MessageCallback) -> None:
     user_id = event.callback.user.user_id
+    if not get_user_settings(user_id):
+        await event.answer(notification="Сначала выбери роль")
+        await event.message.edit(
+            text=build_role_text(),
+            attachments=[build_role_keyboard()],
+        )
+        return
+
     weekday = int(event.callback.payload.split(":", 1)[1])
     awaiting_day[user_id] = weekday
 
@@ -467,6 +697,15 @@ async def on_text_message(event: MessageCreated) -> None:
 
     user_id = event.message.sender.user_id
     chat_id = event.message.recipient.chat_id
+    settings = get_user_settings(user_id)
+
+    if not settings:
+        await bot.send_message(
+            chat_id=chat_id,
+            text=build_role_text(),
+            attachments=[build_role_keyboard()],
+        )
+        return
 
     if user_id not in awaiting_day:
         await bot.send_message(
@@ -492,7 +731,7 @@ async def on_text_message(event: MessageCreated) -> None:
 
     weekday = awaiting_day.pop(user_id)
     hours, orders, weather_bonus = parsed
-    calc = calculate_shift(hours, orders, weekday, weather_bonus)
+    calc = calculate_shift(hours, orders, weekday, settings, weather_bonus)
     save_user_day(user_id, weekday, calc)
 
     await bot.send_message(
