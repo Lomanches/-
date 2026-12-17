@@ -374,26 +374,6 @@ def build_step_keyboard(weekday: int, step_idx: int, has_saved: bool) -> Attachm
     return Attachment(type="inline_keyboard", payload=ButtonsPayload(buttons=rows))
 
 
-def build_summary_keyboard() -> Attachment:
-    buttons = ButtonsPayload(
-        buttons=[
-            [
-                CallbackButton(
-                    text="🔙 К дням недели",
-                    payload="back_menu",
-                    intent=Intent.DEFAULT,
-                ),
-                CallbackButton(
-                    text="🗑 Начать новую неделю",
-                    payload="week_clear_ask",
-                    intent=Intent.NEGATIVE,
-                ),
-            ]
-        ]
-    )
-    return Attachment(type="inline_keyboard", payload=buttons)
-
-
 def build_clear_confirm_keyboard() -> Attachment:
     buttons = ButtonsPayload(
         buttons=[
@@ -488,7 +468,7 @@ def build_shift_text(calc: dict) -> str:
     bonus_note = f" ({', '.join(bonuses)})" if bonuses else ""
 
     lines = [
-        f"✅ {wd_full} сохранён:",
+        f"✅ Итог за {wd_full}:",
         f"• Часы: {format_hours(calc['hours'])} ч × {int(calc['hourly_rate'])} ₽{bonus_note} = {format_rub(calc['hours_pay'])}",
         f"• SLA15: {calc['sla15']} шт. × {int(SLA15_RATE)} ₽ = {format_rub(calc['sla15_pay'])}",
         f"• SLA30+: {calc['sla30']} шт. × {int(SLA30_RATE)} ₽ = {format_rub(calc['sla30_pay'])}",
@@ -504,6 +484,57 @@ def build_shift_text(calc: dict) -> str:
     if calc["weather_bonus"] > 0:
         lines.append(f"• Погода: {format_rub(calc['weather_bonus'])}")
     lines.append(f"💰 Итого за день: {format_rub(calc['total_pay'])}")
+    return "\n".join(lines)
+
+
+def build_week_summary_text(week: dict) -> str:
+    lines = ["📊 Итоги недели:\n"]
+    total_hours = 0.0
+    total_sla15 = 0
+    total_sla30 = 0
+    total_stops = 0
+    total_heavy = 0
+    total_weather = 0.0
+    grand_total = 0.0
+
+    for idx in range(7):
+        item = week.get(str(idx))
+        if not item:
+            continue
+        hours = item.get("hours", 0.0)
+        sla15 = item.get("sla15", item.get("orders", 0))
+        sla30 = item.get("sla30", 0)
+        stops = item.get("happy_stops", 0)
+        heavy = item.get("heavy_routes", 0)
+        weather = item.get("weather_bonus", 0.0)
+        pay = item.get("total_pay", 0.0)
+
+        total_hours += hours
+        total_sla15 += sla15
+        total_sla30 += sla30
+        total_stops += stops
+        total_heavy += heavy
+        total_weather += weather
+        grand_total += pay
+
+        parts = [f"{format_hours(hours)} ч", f"SLA15: {sla15}", f"SLA30+: {sla30}"]
+        if stops > 0:
+            parts.append(f"стопы: {stops}")
+        if heavy > 0:
+            parts.append(f"тяж.: {heavy}")
+        if weather > 0:
+            parts.append(f"погода: {format_rub(weather)}")
+
+        lines.append(f"• {WEEKDAYS_SHORT[idx]}: {', '.join(parts)} → {format_rub(pay)}")
+
+    lines.append("")
+    lines.append(f"Смен: {len(week)} | Часов: {format_hours(total_hours)}")
+    lines.append(f"SLA15: {total_sla15} шт. | SLA30+: {total_sla30} шт.")
+    if total_stops > 0 or total_heavy > 0:
+        lines.append(f"Счастливые стопы: {total_stops} шт. | Тяжёлые маршруты: {total_heavy} шт.")
+    if total_weather > 0:
+        lines.append(f"Погодные надбавки: {format_rub(total_weather)}")
+    lines.append(f"💰 Общий заработок за неделю: {format_rub(grand_total)}")
     return "\n".join(lines)
 
 
@@ -528,7 +559,7 @@ async def advance_input_session(user_id: int, chat_id: int, value) -> None:
         )
         return
 
-    # Все шаги заполнены — считаем и сохраняем смену
+    # Все шаги заполнены — сохраняем смену
     weekday = session["weekday"]
     d = session["data"]
     input_sessions.pop(user_id, None)
@@ -546,9 +577,15 @@ async def advance_input_session(user_id: int, chat_id: int, value) -> None:
     )
     save_user_day(user_id, weekday, calc)
 
+    # 1) Отправляем итог дня ОТДЕЛЬНЫМ сообщением без кнопок — оно никогда не перезапишется
     await bot.send_message(
         chat_id=chat_id,
-        text=f"{build_shift_text(calc)}\n\n{build_menu_text(user_id)}",
+        text=build_shift_text(calc),
+    )
+    # 2) Отдельным сообщением отправляем меню ниже
+    await bot.send_message(
+        chat_id=chat_id,
+        text=build_menu_text(user_id),
         attachments=[build_main_menu(user_id)],
     )
 
@@ -707,6 +744,7 @@ async def on_delete_day(event: MessageCallback) -> None:
 @dp.message_callback(F.callback.payload == "week_summary")
 async def on_week_summary(event: MessageCallback) -> None:
     user_id = event.callback.user.user_id
+    chat_id = event.message.recipient.chat_id
     input_sessions.pop(user_id, None)
     week = get_user_week(user_id)
 
@@ -714,58 +752,18 @@ async def on_week_summary(event: MessageCallback) -> None:
         await event.answer(notification="Сначала добавь хотя бы один день")
         return
 
-    lines = ["📊 Итоги недели:\n"]
-    total_hours = 0.0
-    total_sla15 = 0
-    total_sla30 = 0
-    total_stops = 0
-    total_heavy = 0
-    total_weather = 0.0
-    grand_total = 0.0
-
-    for idx in range(7):
-        item = week.get(str(idx))
-        if not item:
-            continue
-        hours = item.get("hours", 0.0)
-        sla15 = item.get("sla15", item.get("orders", 0))
-        sla30 = item.get("sla30", 0)
-        stops = item.get("happy_stops", 0)
-        heavy = item.get("heavy_routes", 0)
-        weather = item.get("weather_bonus", 0.0)
-        pay = item.get("total_pay", 0.0)
-
-        total_hours += hours
-        total_sla15 += sla15
-        total_sla30 += sla30
-        total_stops += stops
-        total_heavy += heavy
-        total_weather += weather
-        grand_total += pay
-
-        parts = [f"{format_hours(hours)} ч", f"SLA15: {sla15}", f"SLA30+: {sla30}"]
-        if stops > 0:
-            parts.append(f"стопы: {stops}")
-        if heavy > 0:
-            parts.append(f"тяж.: {heavy}")
-        if weather > 0:
-            parts.append(f"погода: {format_rub(weather)}")
-
-        lines.append(f"• {WEEKDAYS_SHORT[idx]}: {', '.join(parts)} → {format_rub(pay)}")
-
-    lines.append("")
-    lines.append(f"Смен: {len(week)} | Часов: {format_hours(total_hours)}")
-    lines.append(f"SLA15: {total_sla15} шт. | SLA30+: {total_sla30} шт.")
-    if total_stops > 0 or total_heavy > 0:
-        lines.append(f"Счастливые стопы: {total_stops} шт. | Тяжёлые маршруты: {total_heavy} шт.")
-    if total_weather > 0:
-        lines.append(f"Погодные надбавки: {format_rub(total_weather)}")
-    lines.append(f"💰 Общий заработок за неделю: {format_rub(grand_total)}")
-
     await event.answer(notification="Итог недели")
-    await event.message.edit(
-        text="\n".join(lines),
-        attachments=[build_summary_keyboard()],
+
+    # 1) Отправляем итоги недели ОТДЕЛЬНЫМ сообщением без кнопок — они останутся в чате навсегда
+    await bot.send_message(
+        chat_id=chat_id,
+        text=build_week_summary_text(week),
+    )
+    # 2) Отдельным сообщением ниже отправляем актуальное меню
+    await bot.send_message(
+        chat_id=chat_id,
+        text=build_menu_text(user_id),
+        attachments=[build_main_menu(user_id)],
     )
 
 
